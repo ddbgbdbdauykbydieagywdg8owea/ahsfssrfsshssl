@@ -1874,6 +1874,7 @@ async function buildCache() {
   if (spotlightChallenge) await updateSpotlightMessage();
   await checkGauntlet();
   await checkMiniCup();
+  await updateChallengeLeaderboardForum();
   await updateMmrChannel();
   await updateChallengeForum();
 
@@ -4333,6 +4334,450 @@ client.on('messageCreate', async message => {
     await startMiniCup(currentNum);
 
     return message.reply(`Mini Cup #${currentNum} skipped — **Mini Cup #${currentNum + 1}** has started in <#${MINI_CUP_CHANNEL_ID}>!`);
+  }
+});
+const CHALLENGE_LB_FORUM_ID = '1581744096463036506';
+const challengeLbLastContent = {}; // Tracks last posted text per board to avoid redundant Discord API edits
+
+async function updateChallengeLeaderboardForum() {
+  const forum = client.channels.cache.get(CHALLENGE_LB_FORUM_ID);
+  if (!forum || !forum.isThreadOnly()) {
+    console.error('Challenge Leaderboard Forum channel not found or is not a forum.');
+    return;
+  }
+
+  // Helper to get human-readable name safely
+  const getMapName = (id) => {
+    const info = CHALLENGE_NAMES[id];
+    return info ? info.name : `Challenge ${id}`;
+  };
+
+  // Helper to get category label for a challenge ID
+  const getMapCategory = (id) => {
+    if (INTRO_IDS.includes(id)) return 'Intro';
+    if (WAYS_TO_CLIMB_IDS.includes(id)) return 'Ways to Climb';
+    if (BOULDERING_IDS.includes(id)) return 'Bouldering';
+    if (NODRIBBLE_DRIFTBALL_IDS.includes(id)) return 'Driftball (No Dribble)';
+    if (PARKOUR_IDS.includes(id)) return 'Parkour';
+    if (CLUB_IDS.includes(id)) return 'Club';
+    if (ZDRIFT_IDS.includes(id)) return 'ZDrift';
+    return 'Other';
+  };
+
+  // Pre-process all challenges in cache with sorted entries
+  const allMaps = [];
+  for (const [id, rawEntries] of Object.entries(cache)) {
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0) continue;
+    const sorted = [...rawEntries].sort((a, b) => a.record - b.record);
+    allMaps.push({
+      id,
+      name: getMapName(id),
+      category: getMapCategory(id),
+      entries: sorted,
+      r1: sorted[0] || null,
+      r2: sorted[1] || null,
+      r3: sorted[2] || null,
+      r4: sorted[3] || null,
+      r5: sorted[4] || null,
+      r7: sorted[6] || null,
+      r25: sorted[24] || null,
+      r50: sorted[49] || null,
+    });
+  }
+
+  const avgRecord = (entries, startIdx, endIdx) => {
+    const slice = entries.slice(startIdx, endIdx);
+    const sum = slice.reduce((acc, e) => acc + e.record, 0);
+    return sum / slice.length;
+  };
+
+  // Define all Top 30 Leaderboards (Purely Time & Skill-Gap Based)
+  const boards = [
+    // --- 1. Pure Map Speed & Length ---
+    {
+      title: 'Top 30 Shortest Challenges (WR)',
+      color: 0x2ecc71,
+      description: 'Fastest World Records across all challenges in the game.',
+      items: allMaps
+        .filter(m => m.r1 && m.entries.length >= 3)
+        .sort((a, b) => a.r1.record - b.r1.record)
+        .slice(0, 30)
+        .map(m => `${m.name} [${m.category}] — ${formatTime(m.r1.record)} (${m.r1.username})`),
+    },
+    {
+      title: 'Top 30 Longest Challenges (WR)',
+      color: 0xe67e22,
+      description: 'Slowest World Records across all challenges — the longest endurance runs.',
+      items: allMaps
+        .filter(m => m.r1 && m.entries.length >= 3)
+        .sort((a, b) => b.r1.record - a.r1.record)
+        .slice(0, 30)
+        .map(m => `${m.name} [${m.category}] — ${formatTime(m.r1.record)} (${m.r1.username})`),
+    },
+    {
+      title: 'Top 30 Fastest Top-5 Averages',
+      color: 0x1abc9c,
+      description: 'Lowest mean time across ranks 1–5 (eliminates single outlier runs).',
+      items: allMaps
+        .filter(m => m.entries.length >= 5)
+        .map(m => ({ ...m, metric: avgRecord(m.entries, 0, 5) }))
+        .sort((a, b) => a.metric - b.metric)
+        .slice(0, 30)
+        .map(m => `${m.name} [${m.category}] — Avg: ${formatTime(m.metric)} (WR: ${formatTime(m.r1.record)})`),
+    },
+    {
+      title: 'Top 30 Slowest Top-5 Averages',
+      color: 0xd35400,
+      description: 'Highest mean time across ranks 1–5.',
+      items: allMaps
+        .filter(m => m.entries.length >= 5)
+        .map(m => ({ ...m, metric: avgRecord(m.entries, 0, 5) }))
+        .sort((a, b) => b.metric - a.metric)
+        .slice(0, 30)
+        .map(m => `${m.name} [${m.category}] — Avg: ${formatTime(m.metric)} (WR: ${formatTime(m.r1.record)})`),
+    },
+    {
+      title: 'Top 30 Fastest 7th-Place Times',
+      color: 0x3498db,
+      description: 'Challenges where even 7th place on the leaderboard is blazing fast.',
+      items: allMaps
+        .filter(m => m.r7)
+        .sort((a, b) => a.r7.record - b.r7.record)
+        .slice(0, 30)
+        .map(m => `${m.name} [${m.category}] — #7: ${formatTime(m.r7.record)} (WR: ${formatTime(m.r1.record)})`),
+    },
+
+    // --- 2. Podium & WR Margins ---
+    {
+      title: 'Top 30 Biggest WR Blowouts (Seconds)',
+      color: 0xf1c40f,
+      description: 'Largest raw time gap between 1st place (WR) and 2nd place.',
+      items: allMaps
+        .filter(m => m.r1 && m.r2)
+        .map(m => ({ ...m, gap: m.r2.record - m.r1.record }))
+        .sort((a, b) => b.gap - a.gap)
+        .slice(0, 30)
+        .map(m => `${m.name} — +${formatTime(m.gap)} lead (${m.r1.username}: ${formatTime(m.r1.record)} vs ${formatTime(m.r2.record)})`),
+    },
+    {
+      title: 'Top 30 Biggest WR Blowouts (Percentage)',
+      color: 0xf39c12,
+      description: 'Largest percentage margin between 1st place and 2nd place.',
+      items: allMaps
+        .filter(m => m.r1 && m.r2 && m.r2.record > 0)
+        .map(m => ({ ...m, pct: ((m.r2.record - m.r1.record) / m.r2.record) * 100 }))
+        .sort((a, b) => b.pct - a.pct)
+        .slice(0, 30)
+        .map(m => `${m.name} — ${m.pct.toFixed(2)}% faster (${m.r1.username}: ${formatTime(m.r1.record)} vs ${formatTime(m.r2.record)})`),
+    },
+    {
+      title: 'Top 30 Closest WR Battles',
+      color: 0xe74c3c,
+      description: 'Smallest time gap separating 1st place and 2nd place.',
+      items: allMaps
+        .filter(m => m.r1 && m.r2)
+        .map(m => ({ ...m, gap: m.r2.record - m.r1.record }))
+        .sort((a, b) => a.gap - b.gap)
+        .slice(0, 30)
+        .map(m => `${m.name} — ${formatTime(m.gap)} gap (${m.r1.username} vs ${m.r2.username} @ ${formatTime(m.r1.record)})`),
+    },
+    {
+      title: 'Top 30 Tightest Podiums (1st to 3rd)',
+      color: 0xc0392b,
+      description: 'Smallest time spread from 1st place down to 3rd place.',
+      items: allMaps
+        .filter(m => m.r1 && m.r3)
+        .map(m => ({ ...m, gap: m.r3.record - m.r1.record }))
+        .sort((a, b) => a.gap - b.gap)
+        .slice(0, 30)
+        .map(m => `${m.name} — ${formatTime(m.gap)} podium spread (WR: ${formatTime(m.r1.record)})`),
+    },
+    {
+      title: 'Top 30 Biggest Podium Drop-Offs (2nd to 3rd)',
+      color: 0x9b59b6,
+      description: 'Largest gap between 2nd place and 3rd place — two-player breakaways.',
+      items: allMaps
+        .filter(m => m.r2 && m.r3)
+        .map(m => ({ ...m, gap: m.r3.record - m.r2.record }))
+        .sort((a, b) => b.gap - a.gap)
+        .slice(0, 30)
+        .map(m => `${m.name} — +${formatTime(m.gap)} drop (#2: ${formatTime(m.r2.record)} vs #3: ${formatTime(m.r3.record)})`),
+    },
+    {
+      title: 'Top 30 Biggest Podium Cutoffs (3rd to 4th)',
+      color: 0x8e44ad,
+      description: 'Largest time gap separating the podium (#3) from 4th place.',
+      items: allMaps
+        .filter(m => m.r3 && m.r4)
+        .map(m => ({ ...m, gap: m.r4.record - m.r3.record }))
+        .sort((a, b) => b.gap - a.gap)
+        .slice(0, 30)
+        .map(m => `${m.name} — +${formatTime(m.gap)} cutoff (#3: ${formatTime(m.r3.record)} vs #4: ${formatTime(m.r4.record)})`),
+    },
+
+    // --- 3. Leaderboard Depth & Tier Gaps ---
+    {
+      title: 'Top 30 Tightest Top 7s (Seconds)',
+      color: 0x2980b9,
+      description: 'Smallest raw spread between 1st place and 7th place.',
+      items: allMaps
+        .filter(m => m.r1 && m.r7)
+        .map(m => ({ ...m, gap: m.r7.record - m.r1.record }))
+        .sort((a, b) => a.gap - b.gap)
+        .slice(0, 30)
+        .map(m => `${m.name} — ${formatTime(m.gap)} spread (WR: ${formatTime(m.r1.record)} to #7: ${formatTime(m.r7.record)})`),
+    },
+    {
+      title: 'Top 30 Tightest Top 7s (Percentage)',
+      color: 0x16a085,
+      description: 'Smallest percentage spread from 1st to 7th place relative to WR.',
+      items: allMaps
+        .filter(m => m.r1 && m.r7 && m.r1.record > 0)
+        .map(m => ({ ...m, pct: ((m.r7.record - m.r1.record) / m.r1.record) * 100 }))
+        .sort((a, b) => a.pct - b.pct)
+        .slice(0, 30)
+        .map(m => `${m.name} — +${m.pct.toFixed(2)}% spread (WR: ${formatTime(m.r1.record)} to #7: ${formatTime(m.r7.record)})`),
+    },
+    {
+      title: 'Top 30 Widest Top-7 Skill Cliffs',
+      color: 0x34495e,
+      description: 'Largest time gap between 1st place and 7th place.',
+      items: allMaps
+        .filter(m => m.r1 && m.r7)
+        .map(m => ({ ...m, gap: m.r7.record - m.r1.record }))
+        .sort((a, b) => b.gap - a.gap)
+        .slice(0, 30)
+        .map(m => `${m.name} — ${formatTime(m.gap)} cliff (WR: ${formatTime(m.r1.record)} vs #7: ${formatTime(m.r7.record)})`),
+    },
+    {
+      title: 'Top 30 Tightest Top 25s',
+      color: 0x27ae60,
+      description: 'Smallest time spread from 1st place down to 25th place.',
+      items: allMaps
+        .filter(m => m.r1 && m.r25)
+        .map(m => ({ ...m, gap: m.r25.record - m.r1.record }))
+        .sort((a, b) => a.gap - b.gap)
+        .slice(0, 30)
+        .map(m => `${m.name} — ${formatTime(m.gap)} Top-25 spread (WR: ${formatTime(m.r1.record)})`),
+    },
+    {
+      title: 'Top 30 Tightest Top 50s',
+      color: 0x2c3e50,
+      description: 'Smallest time spread across the top 50 runs on the leaderboard.',
+      items: allMaps
+        .filter(m => m.r1 && m.r50)
+        .map(m => ({ ...m, gap: m.r50.record - m.r1.record }))
+        .sort((a, b) => a.gap - b.gap)
+        .slice(0, 30)
+        .map(m => `${m.name} — ${formatTime(m.gap)} Top-50 spread (WR: ${formatTime(m.r1.record)})`),
+    },
+    {
+      title: 'Top 30 Biggest Top-3 vs Top-7 Gaps',
+      color: 0x7f8c8d,
+      description: 'Largest difference between the Top-3 average and ranks 4–7 average.',
+      items: allMaps
+        .filter(m => m.entries.length >= 7)
+        .map(m => {
+          const top3Avg = avgRecord(m.entries, 0, 3);
+          const next4Avg = avgRecord(m.entries, 3, 7);
+          return { ...m, gap: next4Avg - top3Avg, top3Avg, next4Avg };
+        })
+        .sort((a, b) => b.gap - a.gap)
+        .slice(0, 30)
+        .map(m => `${m.name} — +${formatTime(m.gap)} elite gap (Top3: ${formatTime(m.top3Avg)} vs #4-7: ${formatTime(m.next4Avg)})`),
+    },
+
+    // --- 4. Category-Specific Shortest & Longest Boards ---
+    ...[
+      { label: 'Parkour', ids: PARKOUR_IDS, color: 0x2ecc71 },
+      { label: 'Bouldering', ids: BOULDERING_IDS, color: 0xe67e22 },
+      { label: 'Driftball (No Dribble)', ids: NODRIBBLE_DRIFTBALL_IDS, color: 0x3498db },
+      { label: 'Club', ids: CLUB_IDS, color: 0x9b59b6 },
+      { label: 'ZDrift', ids: ZDRIFT_IDS, color: 0x1abc9c },
+    ].flatMap(cat => [
+      {
+        title: `Top 30 Shortest ${cat.label} Challenges`,
+        color: cat.color,
+        description: `Fastest World Records in ${cat.label}.`,
+        items: allMaps
+          .filter(m => cat.ids.includes(m.id) && m.r1)
+          .sort((a, b) => a.r1.record - b.r1.record)
+          .slice(0, 30)
+          .map(m => `${m.name} — ${formatTime(m.r1.record)} (${m.r1.username})`),
+      },
+      {
+        title: `Top 30 Longest ${cat.label} Challenges`,
+        color: cat.color,
+        description: `Slowest World Records in ${cat.label}.`,
+        items: allMaps
+          .filter(m => cat.ids.includes(m.id) && m.r1)
+          .sort((a, b) => b.r1.record - a.r1.record)
+          .slice(0, 30)
+          .map(m => `${m.name} — ${formatTime(m.r1.record)} (${m.r1.username})`),
+      },
+    ]),
+  ];
+
+  // Fetch existing threads (active + archived) so restarts never create duplicates
+  const activeThreads = await forum.threads.fetchActive();
+  const archivedThreads = await forum.threads.fetchArchived({ limit: 100 });
+  const existingThreads = new Map();
+  for (const [, t] of activeThreads.threads) existingThreads.set(t.name, t);
+  for (const [, t] of archivedThreads.threads) {
+    if (!existingThreads.has(t.name)) existingThreads.set(t.name, t);
+  }
+
+  for (const board of boards) {
+    if (!board.items.length) continue;
+
+    const lines = board.items.map((line, idx) => `${idx + 1}. ${line}`);
+    const fullDescription = [board.description, '', ...lines].join('\n').slice(0, 4096);
+
+    // Skip Discord edit if nothing changed since last cycle
+    if (challengeLbLastContent[board.title] === fullDescription) continue;
+
+    const embed = new EmbedBuilder()
+      .setTitle(board.title)
+      .setColor(board.color)
+      .setDescription(fullDescription)
+      .setFooter({ text: 'Auto-updates every 2 minutes from live Orion Drift leaderboards' })
+      .setTimestamp();
+
+    try {
+      let thread = existingThreads.get(board.title);
+
+      if (thread) {
+        if (thread.archived) await thread.setArchived(false);
+        const starterMsg = await thread.fetchStarterMessage();
+        if (starterMsg) {
+          await starterMsg.edit({ embeds: [embed] });
+        }
+      } else {
+        thread = await forum.threads.create({
+          name: board.title,
+          message: { embeds: [embed] },
+        });
+        existingThreads.set(board.title, thread);
+        // Brief pause on initial creation to respect Discord thread creation rate limits
+        await new Promise(r => setTimeout(r, 1500));
+      }
+
+      challengeLbLastContent[board.title] = fullDescription;
+    } catch (err) {
+      console.error(`Failed to update forum board "${board.title}":`, err.message);
+    }
+  }
+}
+const CHECK_CHANNEL_ID = '1552508476717273088';
+
+client.on('messageCreate', async (message) => {
+  if (message.author.bot) return;
+  if (message.channel.id !== CHECK_CHANNEL_ID) return;
+
+  const content = message.content.trim();
+  if (!/\bcheck\b/i.test(content)) return;
+
+  const idMatch = content.replace(/\bcheck\b/i, '').trim().match(/([A-Za-z0-9_-]+)/);
+  if (!idMatch) {
+    return message.reply('Include a challenge ID with `check` (for example: `check 12345`).');
+  }
+
+  const challengeId = idMatch[1];
+  const alreadyTracked = ALL_IDS.includes(challengeId) || Boolean(cache[challengeId]);
+
+  const getMapCategory = (id) => {
+    if (INTRO_IDS.includes(id)) return 'Intro';
+    if (WAYS_TO_CLIMB_IDS.includes(id)) return 'Ways to Climb';
+    if (BOULDERING_IDS.includes(id)) return 'Bouldering';
+    if (NODRIBBLE_DRIFTBALL_IDS.includes(id)) return 'Driftball (No Dribble)';
+    if (PARKOUR_IDS.includes(id)) return 'Parkour';
+    if (CLUB_IDS.includes(id)) return 'Club';
+    if (ZDRIFT_IDS.includes(id)) return 'ZDrift';
+    return 'Uncategorized / New';
+  };
+
+  try {
+    // Query the live Orion Drift API directly in case it is not in the fetched cache
+    const res = await fetch(`https://api.oriondrift.com/challenges/${encodeURIComponent(challengeId)}/leaderboard`);
+    if (!res.ok) {
+      return message.reply(`API check for \`${challengeId}\` failed (HTTP ${res.status}) — ID may not exist or has no leaderboard.`);
+    }
+
+    const data = await res.json();
+    const topEntries = Array.isArray(data.top) ? data.top : (Array.isArray(data) ? data : []);
+
+    if (topEntries.length === 0) {
+      return message.reply(`Challenge \`${challengeId}\` responded from the API, but has **0** leaderboard entries yet.`);
+    }
+
+    const sorted = [...topEntries].sort((a, b) => a.record - b.record);
+    const knownName = CHALLENGE_NAMES[challengeId]?.name || data.name || 'Unmapped Challenge';
+    const category = getMapCategory(challengeId);
+
+    const r1 = sorted[0];
+    const r2 = sorted[1] || null;
+    const r3 = sorted[2] || null;
+    const r7 = sorted[6] || null;
+
+    const avgSlice = (end) => {
+      const slice = sorted.slice(0, end);
+      return slice.reduce((acc, e) => acc + e.record, 0) / slice.length;
+    };
+
+    const top3Avg = sorted.length >= 3 ? formatTime(avgSlice(3)) : 'N/A';
+    const top5Avg = sorted.length >= 5 ? formatTime(avgSlice(5)) : 'N/A';
+    const top7Avg = sorted.length >= 7 ? formatTime(avgSlice(7)) : 'N/A';
+    const top30Avg = formatTime(avgSlice(Math.min(30, sorted.length)));
+
+    const wrLeadSec = r2 ? `+${formatTime(r2.record - r1.record)}` : 'N/A';
+    const wrLeadPct = r2 && r2.record > 0
+      ? `${(((r2.record - r1.record) / r2.record) * 100).toFixed(2)}%`
+      : 'N/A';
+    const podiumSpread = r3 ? formatTime(r3.record - r1.record) : 'N/A';
+    const top7SpreadSec = r7 ? formatTime(r7.record - r1.record) : 'N/A';
+    const top7SpreadPct = r7 && r1.record > 0
+      ? `+${(((r7.record - r1.record) / r1.record) * 100).toFixed(2)}%`
+      : 'N/A';
+
+    const statsBlock = [
+      `**Challenge ID:** \`${challengeId}\``,
+      `**Category:** ${category}`,
+      `**In Bot Cache:** ${alreadyTracked ? 'Yes' : 'No (New / Uncached ID)'}`,
+      `**Total Returned Entries:** ${sorted.length}`,
+      '',
+      '**Times & Averages**',
+      `World Record (#1): **${formatTime(r1.record)}** (${r1.username || 'Unknown'})`,
+      `2nd Place (#2): ${r2 ? `**${formatTime(r2.record)}** (${r2.username || 'Unknown'})` : 'N/A'}`,
+      `3rd Place (#3): ${r3 ? `**${formatTime(r3.record)}** (${r3.username || 'Unknown'})` : 'N/A'}`,
+      `7th Place (#7): ${r7 ? `**${formatTime(r7.record)}** (${r7.username || 'Unknown'})` : 'N/A'}`,
+      `Top-3 Avg: ${top3Avg} | Top-5 Avg: ${top5Avg}`,
+      `Top-7 Avg: ${top7Avg} | Top-30 Avg: ${top30Avg}`,
+      '',
+      '**Gaps & Skill Spreads**',
+      `WR Margin (#1 vs #2): ${wrLeadSec} (${wrLeadPct} faster)`,
+      `Podium Spread (#1 to #3): ${podiumSpread}`,
+      `Top-7 Spread (#1 to #7): ${top7SpreadSec} (${top7SpreadPct})`,
+    ].join('\n');
+
+    const top30Lines = sorted
+      .slice(0, 30)
+      .map((entry, idx) => `${idx + 1}. **${entry.username || 'Unknown'}** — ${formatTime(entry.record)}`);
+
+    const infoEmbed = new EmbedBuilder()
+      .setTitle(`Challenge Check: ${knownName}`)
+      .setColor(alreadyTracked ? 0x2ecc71 : 0xf1c40f)
+      .setDescription(statsBlock)
+      .setTimestamp();
+
+    const leaderboardEmbed = new EmbedBuilder()
+      .setTitle(`Top ${Math.min(30, sorted.length)} Leaderboard — ${knownName}`)
+      .setColor(0x3498db)
+      .setDescription(top30Lines.join('\n').slice(0, 4096));
+
+    await message.reply({ embeds: [infoEmbed, leaderboardEmbed] });
+  } catch (err) {
+    console.error(`Error checking challenge ID ${challengeId}:`, err);
+    await message.reply(`Error checking challenge \`${challengeId}\` against the API: ${err.message}`);
   }
 });
 client.login(BOT_TOKEN);
