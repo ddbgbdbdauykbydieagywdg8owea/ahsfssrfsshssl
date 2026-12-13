@@ -4698,7 +4698,7 @@ client.on('messageCreate', async (message) => {
 
   try {
     // Query the live Orion Drift API directly in case it is not in the fetched cache
-    const res = await fetch(`https://api.oriondrift.com/challenges/${encodeURIComponent(challengeId)}/leaderboard`);
+    const res = await fetch(`https://api.oriondrift.net/v1/fleets/global/challenges/${encodeURIComponent(challengeId)}/list?limit=100`);
     if (!res.ok) {
       return message.reply(`API check for \`${challengeId}\` failed (HTTP ${res.status}) — ID may not exist or has no leaderboard.`);
     }
